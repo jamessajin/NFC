@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>NFC Card Maker</title>
+<meta name="claude:search" content="A phone web app that turns typed contact details into an NFC business card. Fill in a form, see the card preview, choose a chip size, then write, check or lock the card. Also called an NFC tag writer or digital business card maker.">
+<style>
+:root{color-scheme:light;--ink:#15243b;--mute:#5a687c;--line:#cfd7e2;--bg:#eef2f6;--accent:#0b6e69;--bad:#a52a2a}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,Roboto,sans-serif}
+main{max-width:480px;margin:auto;padding:20px 16px 48px}
+h1{font-size:1.5rem;line-height:1.2;margin:0 0 16px}
+h2{font-size:1.1rem;margin:28px 0 8px}
+.card{background:var(--ink);color:#fff;border-radius:16px;padding:22px;min-height:190px;display:flex;flex-direction:column;justify-content:space-between;gap:18px;overflow-wrap:anywhere}
+.card .name{font-size:1.5rem;font-weight:700;line-height:1.2}
+.card .role{color:#b9e3df}
+.card .info{font-size:.93rem;white-space:pre-line}
+label{display:block;font-weight:600;font-size:.93rem;margin-top:14px}
+input,select{width:100%;font:inherit;color:inherit;padding:11px 12px;margin-top:4px;border:1px solid var(--line);border-radius:10px;background:#fff}
+fieldset{border:0;padding:0;margin:0}
+.choice{display:flex;gap:10px;align-items:flex-start;font-weight:400;background:#fff;border:1px solid var(--line);border-radius:10px;padding:12px;margin-top:8px}
+.choice input{width:20px;height:20px;margin:2px 0 0;flex:none;accent-color:var(--accent)}
+.choice small,.hint{color:var(--mute);font-size:.88rem;display:block}
+button,.btn{display:block;width:100%;font:inherit;font-weight:600;text-align:center;text-decoration:none;padding:13px;margin-top:10px;border-radius:10px;border:1px solid var(--accent);background:#fff;color:var(--accent);cursor:pointer}
+.primary{background:var(--accent);color:#fff}
+button:disabled{opacity:.5;cursor:default}
+.danger{border-color:var(--bad);color:var(--bad)}
+:focus-visible{outline:3px solid #e0912f;outline-offset:2px}
+#status{margin-top:12px;padding:12px;border-radius:10px;background:#fff;border-left:5px solid var(--accent);white-space:pre-line;overflow-wrap:anywhere}
+#status.bad{border-color:var(--bad)}
+#status:empty{display:none}
+.over{color:var(--bad);font-weight:600}
+</style>
+</head>
+<body>
+<main id="maker" hidden>
+  <h1>NFC Card Maker</h1>
+  <div class="card" id="preview"></div>
+
+  <h2>Card details</h2>
+  <form id="form" autocomplete="on" onsubmit="return false">
+    <label>Full name <input name="n" autocomplete="name" required></label>
+    <label>Job title <input name="t" autocomplete="organization-title"></label>
+    <label>School or organisation <input name="o" autocomplete="organization"></label>
+    <label>Mobile, with country code <input name="p" type="tel" autocomplete="tel" placeholder="+971 5"></label>
+    <label>Landline, with country and area code <input name="l" type="tel" autocomplete="off" placeholder="+971 6"></label>
+    <label>Email <input name="e" type="email" autocomplete="email"></label>
+    <label>Website <input name="w" inputmode="url" autocomplete="url"></label>
+    <label>Address <input name="a" autocomplete="street-address"></label>
+  </form>
+
+  <h2>Card type</h2>
+  <fieldset>
+    <label class="choice"><input type="radio" name="mode" value="link" checked>
+      <span><b>Opens a card page</b><small>For Android and iPhone. Needs internet when tapped.</small></span></label>
+    <label class="choice"><input type="radio" name="mode" value="vcard">
+      <span><b>Contact stored on the card</b><small>For Android. Works without internet.</small></span></label>
+  </fieldset>
+  <label>Blank card chip
+    <select id="chip">
+      <option value="144">NTAG213 (144 bytes)</option>
+      <option value="504" selected>NTAG215 (504 bytes)</option>
+      <option value="888">NTAG216 (888 bytes)</option>
+    </select></label>
+  <p class="hint" id="size" aria-live="polite"></p>
+
+  <button class="primary" id="write">Write to card</button>
+  <button id="cancel" hidden>Cancel</button>
+  <div id="status" role="status"></div>
+  <button id="read">Check a card</button>
+  <button id="view">Preview the card page</button>
+  <button id="lock" class="danger">Lock a card permanently</button>
+  <p class="hint">Anyone who taps the card can read these details. Locking stops anyone from changing it, including you.</p>
+</main>
+
+<main id="viewer" hidden>
+  <div class="card" id="shown"></div>
+  <button class="primary" id="save">Save contact</button>
+  <div id="links"></div>
+  <button id="back" hidden>Back to card maker</button>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const KEYS = ['n','t','o','p','e','w','a','l']; // order is stored on cards: only add at the end
+const SHOW = ['n','t','o','p','l','e','w','a'];
+const enc = new TextEncoder();
+
+// The details sit after # in the link, so they are never sent to the web host.
+function pack(d){
+  let s = ''; enc.encode(KEYS.map(k => d[k] || '').join('\n').trimEnd()).forEach(b => s += String.fromCharCode(b));
+  return btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+}
+function unpack(s){
+  const bin = atob(s.replace(/-/g,'+').replace(/_/g,'/'));
+  const v = new TextDecoder('utf-8',{fatal:true}).decode(Uint8Array.from(bin, c => c.charCodeAt(0))).split('\n');
+  return Object.fromEntries(KEYS.map((k,i) => [k, v[i] || '']));
+}
+function site(w){
+  if(!w) return '';
+  try{
+    const u = new URL(/^[a-z][a-z0-9+.-]*:/i.test(w) ? w : 'https://' + w);
+    return /^https?:$/.test(u.protocol) ? u.href : '';
+  }catch{ return ''; }
+}
+function vcard(d){
+  const x = s => s.replace(/\\/g,'\\\\').replace(/\n/g,'\\n').replace(/([,;])/g,'\\$1');
+  const parts = d.n.trim().split(/\s+/), last = parts.length > 1 ? parts.pop() : '';
+  const l = ['BEGIN:VCARD','VERSION:3.0',`N:${x(last)};${x(parts.join(' '))};;;`,`FN:${x(d.n)}`];
+  if(d.t) l.push('TITLE:' + x(d.t));
+  if(d.o) l.push('ORG:' + x(d.o));
+  if(d.p) l.push('TEL;TYPE=CELL:' + x(d.p));
+  if(d.l) l.push('TEL;TYPE=WORK,VOICE:' + x(d.l));
+  if(d.e) l.push('EMAIL:' + x(d.e));
+  if(site(d.w)) l.push('URL:' + site(d.w));
+  if(d.a) l.push(`ADR:;;${x(d.a)};;;;`);
+  return l.concat('END:VCARD','').join('\r\n');
+}
+function draw(el, d){
+  const div = (c,t) => { const e = document.createElement('div'); e.className = c; e.textContent = t; return e; };
+  const top = document.createElement('div');
+  top.append(div('name', d.n || 'Your name'), div('role', [d.t,d.o].filter(Boolean).join(', ')));
+  el.replaceChildren(top, div('info', [d.p && 'Mobile: ' + d.p, d.l && 'Landline: ' + d.l, d.e, d.w, d.a].filter(Boolean).join('\n')));
+}
+const base = () => location.origin + location.pathname.replace(/index\.html$/,'');
+
+/* ---------- card page, seen by the person who taps ---------- */
+function showCard(d){
+  $('viewer').hidden = false; $('maker').hidden = true;
+  document.title = d.n || 'Contact card';
+  draw($('shown'), d);
+  const link = (text, href) => { const a = document.createElement('a'); a.className = 'btn'; a.textContent = text; a.href = href; return a; };
+  const out = [];
+  if(d.p) out.push(link('Call mobile', 'tel:' + d.p.replace(/[^\d+]/g,'')));
+  if(d.l) out.push(link('Call landline', 'tel:' + d.l.replace(/[^\d+]/g,'')));
+  if(d.e) out.push(link('Email', 'mailto:' + encodeURIComponent(d.e).replace(/%40/g,'@')));
+  if(site(d.w)) out.push(link('Open website', site(d.w)));
+  $('links').replaceChildren(...out);
+  $('save').onclick = () => {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([vcard(d)], {type:'text/vcard'}));
+    a.download = (d.n.replace(/[^\p{L}\p{M}\d ]/gu,'').trim() || 'contact') + '.vcf';
+    a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  };
+}
+
+/* ---------- maker ---------- */
+const form = $('form');
+const details = () => Object.fromEntries(KEYS.map(k => [k, form.elements[k].value.trim()]));
+const mode = () => document.querySelector('[name=mode]:checked').value;
+const ready = 'NDEFReader' in window && window.isSecureContext;
+function record(d){
+  return mode() === 'link'
+    ? {recordType:'url', data: base() + '#' + pack(d)}
+    : {recordType:'mime', mediaType:'text/vcard', data: enc.encode(vcard(d))};
+}
+function bytes(r){
+  const payload = r.recordType === 'url' ? enc.encode(r.data.replace(/^https:\/\//,'')).length + 1 : r.data.length;
+  const msg = payload + (payload > 255 ? 6 : 3) + (r.recordType === 'url' ? 1 : r.mediaType.length);
+  return msg + (msg > 254 ? 4 : 2) + 1;
+}
+function say(t, bad){ $('status').textContent = t; $('status').className = bad ? 'bad' : ''; }
+function refresh(){
+  const d = details(); draw($('preview'), d);
+  const used = bytes(record(d)), max = +$('chip').value;
+  $('size').textContent = used > max
+    ? `Uses ${used} of ${max} bytes. Too long: shorten the details or choose a bigger chip.`
+    : `Uses ${used} of ${max} bytes`;
+  $('size').classList.toggle('over', used > max);
+  try{ localStorage.setItem('nfc-card', JSON.stringify(d)); }catch{}
+  return used <= max;
+}
+function explain(e){
+  return ({
+    NotAllowedError:'NFC permission was refused. Allow NFC for this site in Chrome, then try again.',
+    NotSupportedError:'This phone has no NFC, or this card type is not supported.',
+    NotReadableError:'NFC is switched off. Turn it on in phone settings, then try again.',
+    NetworkError:'The card moved too soon, is locked, or is too small. Hold it still and try again.'
+  })[e.name] || 'That did not work: ' + e.message;
+}
+let job = null;
+function busy(on){
+  for(const id of ['write','read','lock']) $(id).disabled = on || !ready;
+  $('cancel').hidden = !on;
+}
+$('cancel').onclick = () => { if(job) job.abort(); say('Cancelled.'); };
+async function run(prompt, work){
+  const ctl = job = new AbortController();
+  busy(true); say(prompt);
+  try{
+    const nfc = new NDEFReader();
+    const done = await work(nfc, ctl.signal);
+    say(done);
+    if(navigator.vibrate) navigator.vibrate(150);
+    // Keep NFC held briefly so Android does not open the card straight away.
+    setTimeout(() => ctl.abort(), 3000);
+  }catch(e){
+    if(!ctl.signal.aborted){ say(explain(e), true); ctl.abort(); }
+  }finally{ busy(false); }
+}
+$('write').onclick = () => {
+  const d = details();
+  if(!d.n){ say('Enter a full name first.', true); form.elements.n.focus(); return; }
+  if(d.w && !site(d.w)){ say('Check the website address.', true); form.elements.w.focus(); return; }
+  if(!refresh()){ say('The details do not fit on this chip.', true); return; }
+  const r = record(d);
+  run('Hold the blank card flat against the back of the phone. Anything already on it will be replaced.', async (nfc, signal) => {
+    await nfc.scan({signal});
+    await nfc.write({records:[r]}, {overwrite:true, signal});
+    return 'Card written. Take it away, then use Check a card to test it.';
+  });
+};
+$('read').onclick = () => run('Hold a card against the back of the phone.', async (nfc, signal) => {
+  await nfc.scan({signal});
+  const {message} = await new Promise((ok, no) => {
+    nfc.onreading = ok;
+    nfc.onreadingerror = () => no(new Error('the card could not be read.'));
+    signal.addEventListener('abort', () => no(new DOMException('','AbortError')));
+  });
+  const text = message.records.map(r => {
+    if(r.recordType === 'empty' || !r.data) return '';
+    const s = new TextDecoder(r.encoding || 'utf-8').decode(r.data);
+    if(r.recordType === 'url' && s.startsWith(base() + '#')){
+      try{ const d = unpack(s.split('#')[1]); return SHOW.map(k => d[k]).filter(Boolean).join('\n'); }catch{}
+    }
+    return s;
+  }).filter(Boolean).join('\n\n');
+  return text ? 'This card holds:\n' + text : 'This card is empty.';
+});
+$('lock').onclick = () => {
+  if(!confirm('Lock the next card you tap? This cannot be undone, and the card can never be changed again.')) return;
+  run('Hold the card you want to lock against the back of the phone.', async (nfc, signal) => {
+    if(!nfc.makeReadOnly) throw new Error('update Chrome to use locking.');
+    await nfc.scan({signal});
+    await nfc.makeReadOnly({signal});
+    return 'Card locked.';
+  });
+};
+$('view').onclick = () => { showCard(details()); $('back').hidden = false; scrollTo(0,0); };
+$('back').onclick = () => { $('back').hidden = true; route(); };
+form.oninput = refresh;
+$('chip').onchange = refresh;
+document.querySelectorAll('[name=mode]').forEach(r => r.onchange = refresh);
+
+function route(){
+  if(job) job.abort();
+  if(location.hash.length > 1){
+    try{ showCard(unpack(location.hash.slice(1))); return; }catch{}
+  }
+  $('viewer').hidden = true; $('maker').hidden = false; document.title = 'NFC Card Maker';
+  refresh();
+}
+try{
+  const d = JSON.parse(localStorage.getItem('nfc-card')) || {};
+  KEYS.forEach(k => form.elements[k].value = d[k] || '');
+}catch{}
+busy(false);
+if(!ready) say('Writing is off here. Open this page from its https address in Chrome on an Android phone with NFC.', true);
+window.onhashchange = route;
+route();
+</script>
+</body>
+</html>
